@@ -36,8 +36,6 @@
 #include "user.h"
 #include "unicode.h"
 
-static const struct ratio no_dpi;
-
 /* a window property */
 struct property
 {
@@ -104,10 +102,9 @@ static const struct object_ops window_ops =
 };
 
 /* flags that can be set by the client */
-#define PAINT_HAS_SURFACE          SET_WINPOS_PAINT_SURFACE
-#define PAINT_HAS_PIXEL_FORMAT     SET_WINPOS_PIXEL_FORMAT
-#define PAINT_HAS_LAYERED_SURFACE  SET_WINPOS_LAYERED_WINDOW
-#define PAINT_CLIENT_FLAGS         (PAINT_HAS_SURFACE | PAINT_HAS_PIXEL_FORMAT | PAINT_HAS_LAYERED_SURFACE)
+#define PAINT_HAS_SURFACE        SET_WINPOS_PAINT_SURFACE
+#define PAINT_HAS_PIXEL_FORMAT   SET_WINPOS_PIXEL_FORMAT
+#define PAINT_CLIENT_FLAGS       (PAINT_HAS_SURFACE | PAINT_HAS_PIXEL_FORMAT)
 /* flags only manipulated by the server */
 #define PAINT_INTERNAL           0x0010  /* internal WM_PAINT pending */
 #define PAINT_ERASE              0x0020  /* needs WM_ERASEBKGND */
@@ -294,7 +291,7 @@ static struct rectangle monitors_get_union_rect( struct winstation *winstation, 
 }
 
 /* returns the largest intersecting or nearest monitor, keep in sync with win32u/sysparams.c */
-static struct monitor_info *get_monitor_from_rect( struct winstation *winstation, const struct rectangle *rect, int is_raw )
+static struct monitor_info *get_monitor_from_rect( struct winstation *winstation, const struct rectangle *rect, bool is_raw )
 {
     struct monitor_info *monitor, *nearest = NULL, *found = NULL, *end;
     unsigned int max_area = 0, min_distance = -1;
@@ -347,7 +344,7 @@ static void map_point_raw_to_virt( struct desktop *desktop, int *x, int *y )
     struct rectangle rect = {*x, *y, *x + 1, *y + 1};
     struct monitor_info *monitor;
 
-    if (!(monitor = get_monitor_from_rect( desktop->winstation, &rect, 1 ))) return;
+    if (!(monitor = get_monitor_from_rect( desktop->winstation, &rect, true ))) return;
     width_to = monitor->virt.right - monitor->virt.left;
     height_to = monitor->virt.bottom - monitor->virt.top;
     width_from = monitor->raw.right - monitor->raw.left;
@@ -363,18 +360,17 @@ static void map_point_raw_to_virt( struct desktop *desktop, int *x, int *y )
 }
 
 /* get the per-monitor DPI for a window */
-static struct ratio get_monitor_dpi( struct window *win )
+static unsigned int get_monitor_dpi( struct window *win )
 {
     while (!is_toplevel( win )) win = win->parent;
     return win->shared->dpi;
 }
 
-static struct ratio get_window_dpi( struct window *win )
+/* return the window DPI according to its DPI awareness */
+static unsigned int get_window_dpi( struct window *win )
 {
-    struct ratio dpi = {1, 1};
     if (NTUSER_DPI_CONTEXT_IS_MONITOR_AWARE( win->shared->dpi_context )) return get_monitor_dpi( win );
-    dpi.num = NTUSER_DPI_CONTEXT_GET_DPI( win->shared->dpi_context );
-    return dpi;
+    return NTUSER_DPI_CONTEXT_GET_DPI( win->shared->dpi_context );
 }
 
 /* link a window at the right place in the siblings list */
@@ -444,18 +440,37 @@ static int link_window( struct window *win, struct window *previous )
     return old_prev != win->entry.prev;
 }
 
+static void sync_parent_monitor_dpi( struct window *win )
+{
+    struct window *child;
+
+    SHARED_WRITE_BEGIN( win->shared, window_shm_t )
+    {
+        shared->dpi         = win->parent->shared->dpi;
+        shared->scale       = win->parent->shared->scale;
+    }
+    SHARED_WRITE_END;
+
+    LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry )
+        sync_parent_monitor_dpi( child );
+}
+
 static void set_window_monitor_dpi( struct window *win )
 {
     struct monitor_info *info;
+    struct window *child;
 
-    if (!(info = get_monitor_from_rect( win->desktop->winstation, &win->window_rect, 0 ))) return;
+    if (!(info = get_monitor_from_rect( win->desktop->winstation, &win->window_rect, false ))) return;
 
     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
     {
         shared->dpi     = info->dpi;
-        shared->raw_dpi = info->raw_dpi;
+        shared->scale   = info->scale;
     }
     SHARED_WRITE_END;
+
+    LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry )
+        sync_parent_monitor_dpi( child );
 }
 
 /* attach or detach the parent window thread input if necessary */
@@ -494,12 +509,7 @@ static int set_parent_window( struct window *win, struct window *parent )
         link_window( win, WINPTR_TOP );
 
         if (is_desktop_window( parent )) set_window_monitor_dpi( win );
-        else SHARED_WRITE_BEGIN( win->shared, window_shm_t )
-        {
-            shared->dpi         = parent->shared->dpi;
-            shared->raw_dpi     = parent->shared->raw_dpi;
-        }
-        SHARED_WRITE_END;
+        else sync_parent_monitor_dpi( win );
 
         if (win->paint_flags & (PAINT_HAS_PIXEL_FORMAT | PAINT_PIXEL_FORMAT_CHILD))
             update_pixel_format_flags( win );
@@ -680,8 +690,8 @@ void post_desktop_message( struct desktop *desktop, unsigned int message,
 
 /* create a new window structure (note: the window is not linked in the window tree) */
 static struct window *create_window( struct window *parent, struct window *owner, atom_t atom,
-                                     mod_handle_t class_instance, bool ansi, unsigned int dpi_context,
-                                     struct ratio dpi, struct ratio raw_dpi )
+                                     mod_handle_t class_instance, unsigned int dpi_context,
+                                     unsigned int dpi, struct ratio scale )
 {
     data_size_t extra_size, private_size;
     struct window *win = NULL;
@@ -752,12 +762,9 @@ static struct window *create_window( struct window *parent, struct window *owner
         shared->fnid            = fnid;
         shared->private_size    = private_size;
         shared->dpi             = dpi;
-        shared->raw_dpi         = raw_dpi;
+        shared->scale           = scale;
         shared->extra_size      = extra_size;
-        memset( (void *)&shared->info, 0, sizeof(shared->info) );
         memset( (void *)shared->extra, 0, extra_size );
-        shared->info.wndproc    = get_class_wndproc( win->class, &ansi );
-        shared->ansi            = ansi;
     }
     SHARED_WRITE_END;
 
@@ -885,30 +892,30 @@ static inline void inc_window_paint_count( struct window *win, int incr )
 }
 
 /* map a point between different DPI scaling levels */
-static void map_dpi_point( struct window *win, int *x, int *y, struct ratio from, struct ratio to )
+static void map_dpi_point( struct window *win, int *x, int *y, unsigned int from, unsigned int to )
 {
-    if (!from.num) from = get_monitor_dpi( win );
-    if (!to.num) to = get_monitor_dpi( win );
-    if (from.num == to.num) return;
+    if (!from) from = get_monitor_dpi( win );
+    if (!to) to = get_monitor_dpi( win );
+    if (from == to) return;
     *x = scale_dpi( *x, from, to );
     *y = scale_dpi( *y, from, to );
 }
 
 /* map a window rectangle between different DPI scaling levels */
-static void map_dpi_rect( struct window *win, struct rectangle *rect, struct ratio from, struct ratio to )
+static void map_dpi_rect( struct window *win, struct rectangle *rect, unsigned int from, unsigned int to )
 {
-    if (!from.num) from = get_monitor_dpi( win );
-    if (!to.num) to = get_monitor_dpi( win );
-    if (from.num == to.num) return;
+    if (!from) from = get_monitor_dpi( win );
+    if (!to) to = get_monitor_dpi( win );
+    if (from == to) return;
     scale_dpi_rect( rect, from, to );
 }
 
 /* map a region between different DPI scaling levels */
-static void map_dpi_region( struct window *win, struct region *region, struct ratio from, struct ratio to )
+static void map_dpi_region( struct window *win, struct region *region, unsigned int from, unsigned int to )
 {
-    if (!from.num) from = get_monitor_dpi( win );
-    if (!to.num) to = get_monitor_dpi( win );
-    if (from.num == to.num) return;
+    if (!from) from = get_monitor_dpi( win );
+    if (!to) to = get_monitor_dpi( win );
+    if (from == to) return;
     scale_region( region, from, to );
 }
 
@@ -923,7 +930,7 @@ static inline void client_to_screen( struct window *win, int *x, int *y )
 }
 
 /* convert coordinates from screen to client coords and dpi */
-static void screen_to_client( struct window *win, int *x, int *y, struct ratio dpi )
+static void screen_to_client( struct window *win, int *x, int *y, unsigned int dpi )
 {
     int offset_x = 0, offset_y = 0;
 
@@ -972,7 +979,7 @@ static int is_parent_composited( struct window *win )
 }
 
 /* check if point is inside the window, and map to window dpi */
-static int is_point_in_window( struct window *win, int *x, int *y, struct ratio dpi )
+static int is_point_in_window( struct window *win, int *x, int *y, unsigned int dpi )
 {
     if (!is_visible( win )) return 0;
     if (is_disabled( win ) && is_child( win )) return 0;
@@ -1099,7 +1106,7 @@ user_handle_t shallow_window_from_point( struct desktop *desktop, int x, int y )
     {
         int x_child = x, y_child = y;
 
-        if (!is_point_in_window( ptr, &x_child, &y_child, no_dpi )) continue;  /* skip it */
+        if (!is_point_in_window( ptr, &x_child, &y_child, 0 )) continue;  /* skip it */
         return ptr->handle;
     }
     return desktop->top_window->handle;
@@ -1114,14 +1121,14 @@ struct thread *window_thread_from_point( user_handle_t scope, int x, int y )
 
     map_point_raw_to_virt( win->desktop, &x, &y );
 
-    screen_to_client( win, &x, &y, no_dpi );
+    screen_to_client( win, &x, &y, 0 );
     win = child_window_from_point( win, x, y );
     if (!win->thread) return NULL;
     return (struct thread *)grab_object( win->thread );
 }
 
 /* return list of all windows containing point (in absolute coords) */
-static int all_windows_from_point( struct window *top, int x, int y, struct ratio dpi,
+static int all_windows_from_point( struct window *top, int x, int y, unsigned int dpi,
                                    struct user_handle_array *array )
 {
     if (!is_desktop_window( top ) && !is_desktop_window( top->parent ))
@@ -2285,6 +2292,17 @@ DECL_HANDLER(create_window)
     struct unicode_str cls_name = get_req_unicode_str();
     struct atom_table *table = get_user_atom_table();
     atom_t atom = req->atom;
+    struct window_info info;
+    bool ansi = req->ansi;
+
+    if (cls_name.len < sizeof(info))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    memcpy( &info, cls_name.str, sizeof(info) );
+    cls_name.str += sizeof(info) / sizeof(WCHAR);
+    cls_name.len -= sizeof(info);
 
     reply->handle = 0;
     if (req->parent)
@@ -2314,20 +2332,21 @@ DECL_HANDLER(create_window)
 
     if (!atom) atom = find_atom( table, cls_name );
 
-    if (!(win = create_window( parent, owner, atom, req->class_instance, !!req->ansi,
-                               req->dpi_context, req->dpi, req->raw_dpi )))
+    if (!(win = create_window( parent, owner, atom, req->class_instance,
+                               req->dpi_context, req->dpi, req->scale )))
         return;
+    info.wndproc = get_class_wndproc( win->class, &ansi );
 
     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
     {
-        shared->info.instance   = req->instance;
+        memcpy( (void *)&shared->info, &info, sizeof(info) );
+        shared->ansi = ansi;
+
         if (parent && !is_desktop_window( parent ))
         {
             shared->dpi         = parent->shared->dpi;
-            shared->raw_dpi     = parent->shared->raw_dpi;
+            shared->scale       = parent->shared->scale;
         }
-        shared->info.style.ws = req->style;
-        shared->info.style.ex = req->ex_style;
     }
     SHARED_WRITE_END;
 
@@ -2348,7 +2367,11 @@ DECL_HANDLER(set_window_fnid)
     unsigned int fnid;
 
     if (!(win = get_window( req->handle ))) return;
-    if (is_desktop_window( win ) && win->thread != current) return set_error( STATUS_ACCESS_DENIED );
+    if (is_desktop_window( win ) && win->thread != current)
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
 
     if (!(class = grab_class( current->process, req->atom, 0, &class_locator ))) return;
     fnid = get_class_fnid( class, &extra_size, &private_size );
@@ -2374,7 +2397,10 @@ DECL_HANDLER(set_parent)
 
     /* reparenting to a window with a different DPI awareness isn't allowed */
     if (parent && !is_desktop_window( parent ) && !is_dpi_awareness_compatible( win, parent ))
-        return set_error( STATUS_INVALID_STATE_TRANSITION );
+    {
+        set_error( STATUS_INVALID_STATE_TRANSITION );
+        return;
+    }
 
     if (is_desktop_window(win) || is_orphan_window( win ) || (parent && is_orphan_window( parent )))
     {
@@ -2408,7 +2434,7 @@ DECL_HANDLER(destroy_window)
 /* retrieve the desktop window for the current thread */
 DECL_HANDLER(get_desktop_window)
 {
-    static const struct monitor_info default_info = { .dpi = { USER_DEFAULT_SCREEN_DPI, 1 }, .raw_dpi = { USER_DEFAULT_SCREEN_DPI, 1 } };
+    static const struct monitor_info default_info = { .dpi = USER_DEFAULT_SCREEN_DPI, .scale = { USER_DEFAULT_SCREEN_DPI, 1 } };
     static const struct rectangle desktop_rect = { 0, 0, 1, 1 };
     const struct monitor_info *info = NULL;
 
@@ -2419,14 +2445,18 @@ DECL_HANDLER(get_desktop_window)
     if (!desktop->top_window && req->force)  /* create it */
     {
         if (!(info = get_monitor_from_rect( desktop->winstation, &desktop_rect, false ))) info = &default_info;
-        if ((desktop->top_window = create_window( NULL, NULL, DESKTOP_ATOM, 0, false, NTUSER_DPI_PER_MONITOR_AWARE, info->dpi, info->raw_dpi )))
+        if ((desktop->top_window = create_window( NULL, NULL, DESKTOP_ATOM, 0, NTUSER_DPI_PER_MONITOR_AWARE, info->dpi, info->scale )))
         {
-            detach_window_thread( desktop->top_window );
             SHARED_WRITE_BEGIN( desktop->top_window->shared, window_shm_t )
             {
+                bool ansi = false;
+                memset( (void *)&shared->info, 0, sizeof(info) );
                 shared->info.style.ws = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+                shared->info.wndproc = get_class_wndproc( desktop->top_window->class, &ansi );
+                shared->ansi = ansi;
             }
             SHARED_WRITE_END;
+            detach_window_thread( desktop->top_window );
         }
     }
 
@@ -2438,14 +2468,18 @@ DECL_HANDLER(get_desktop_window)
         atom_t atom = add_atom( table, name );
 
         if (!info && !(info = get_monitor_from_rect( desktop->winstation, &desktop_rect, false ))) info = &default_info;
-        if (atom && (desktop->msg_window = create_window( NULL, NULL, atom, 0, false, NTUSER_DPI_PER_MONITOR_AWARE, info->dpi, info->raw_dpi )))
+        if (atom && (desktop->msg_window = create_window( NULL, NULL, atom, 0, NTUSER_DPI_PER_MONITOR_AWARE, info->dpi, info->scale )))
         {
-            detach_window_thread( desktop->msg_window );
             SHARED_WRITE_BEGIN( desktop->msg_window->shared, window_shm_t )
             {
+                bool ansi = false;
+                memset( (void *)&shared->info, 0, sizeof(info) );
                 shared->info.style.ws = WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+                shared->info.wndproc = get_class_wndproc( desktop->msg_window->class, &ansi );
+                shared->ansi = ansi;
             }
             SHARED_WRITE_END;
+            detach_window_thread( desktop->msg_window );
         }
     }
 
@@ -2838,11 +2872,9 @@ DECL_HANDLER(set_window_pos)
     old_client = win->client_rect;
     set_window_pos( win, previous, flags, &window_rect, &client_rect,
                     &visible_rect, &surface_rect, &valid_rect );
-    if (old_visible != is_visible( win ) && (memcmp( &old_client, &win->client_rect, sizeof(old_client) )
+    if (old_visible && is_visible( win ) && (memcmp( &old_client, &win->client_rect, sizeof(old_client) )
         || memcmp( &old_window, &win->window_rect, sizeof(old_window) )))
         update_cursor_pos( win->desktop );
-
-    if (win->paint_flags & SET_WINPOS_LAYERED_WINDOW) validate_whole_window( win );
 
     reply->new_style = win->shared->info.style.ws;
     reply->new_ex_style = win->shared->info.style.ex;

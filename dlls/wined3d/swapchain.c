@@ -596,6 +596,9 @@ static void wined3d_swapchain_gl_rotate(struct wined3d_swapchain *swapchain, str
     wined3d_texture_invalidate_location(&texture_prev->t, 0, ~(locations0 & supported_locations));
 
     device_invalidate_state(swapchain->device, STATE_FRAMEBUFFER);
+
+    swapchain->current_buffer_index++;
+    swapchain->current_buffer_index %= swapchain->state.desc.backbuffer_count;
 }
 
 static bool swapchain_present_is_partial_copy(struct wined3d_swapchain *swapchain, const RECT *dst_rect)
@@ -663,10 +666,8 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
 
         wined3d_texture_load_location(back_buffer, 0, context, back_buffer->resource.draw_binding);
 
-        if (gl_info->supported[ARB_FRAMEBUFFER_SRGB])
-            gl_info->gl_ops.gl.p_glDisable(GL_FRAMEBUFFER_SRGB);
-
         swapchain_blit(swapchain, context, src_rect, dst_rect);
+
         if (swapchain->device->context_count > 1)
         {
             WARN_(d3d_perf)("Multiple contexts, calling glFinish() to enforce ordering.\n");
@@ -680,9 +681,7 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
     if (context->d3d_info->fences)
         wined3d_context_gl_submit_command_fence(context_gl);
 
-    /* Skip wined3d_swapchain_gl_rotate() to fix flickering for swapchain buffer_count > 1
-     * required for support of DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL 0x3
-     * https://gitlab.winehq.org/wine/wine/-/merge_requests/10567 */
+    wined3d_swapchain_gl_rotate(swapchain, context);
 
     TRACE("SwapBuffers called, Starting new frame\n");
 
@@ -1276,6 +1275,9 @@ static void wined3d_swapchain_vk_rotate(struct wined3d_swapchain *swapchain, str
     wined3d_texture_invalidate_location(&texture_prev->t, 0, ~(locations0 & supported_locations));
 
     device_invalidate_state(swapchain->device, STATE_FRAMEBUFFER);
+
+    swapchain->current_buffer_index++;
+    swapchain->current_buffer_index %= swapchain->state.desc.backbuffer_count;
 }
 
 static void swapchain_vk_present(struct wined3d_swapchain *swapchain, const RECT *src_rect,
@@ -1314,9 +1316,8 @@ static void swapchain_vk_present(struct wined3d_swapchain *swapchain, const RECT
         }
     }
 
-    /* Skip wined3d_swapchain_vk_rotate() to fix flickering for swapchain buffer_count > 1
-     * required for support of DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL 0x3
-     * https://gitlab.winehq.org/wine/wine/-/merge_requests/10567 */
+    wined3d_swapchain_vk_rotate(swapchain, context_vk);
+
     wined3d_texture_validate_location(swapchain->front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
     wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);
 

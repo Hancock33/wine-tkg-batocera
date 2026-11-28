@@ -796,7 +796,8 @@ static void init_framebuffer_attachment( struct opengl_drawable *drawable, GLenu
     case GL_RENDERBUFFER:
         if (attachment != GL_DEPTH_ATTACHMENT && fbo == drawable->read_fbo) ERR( "Unexpected GL_RENDERBUFFER for read FBO\n" );
         funcs->p_glBindRenderbuffer( GL_RENDERBUFFER, name );
-        funcs->p_glRenderbufferStorageMultisample( GL_RENDERBUFFER, desc->samples, internal_format, size.cx, size.cy );
+        if (fbo == drawable->read_fbo) funcs->p_glRenderbufferStorage( GL_RENDERBUFFER, internal_format, size.cx, size.cy );
+        else funcs->p_glRenderbufferStorageMultisample( GL_RENDERBUFFER, desc->samples, internal_format, size.cx, size.cy );
         break;
     case GL_TEXTURE:
         if (drawable->read_fbo != drawable->draw_fbo && fbo == drawable->draw_fbo) ERR( "Unexpected GL_TEXTURE for draw FBO\n" );
@@ -957,6 +958,7 @@ static void framebuffer_surface_destroy( struct opengl_drawable *drawable )
     {
         make_thread_context_current( surface->root_context, NULL );
         framebuffer_surface_reset( drawable );
+        make_client_context_current();
     }
     if (surface->swapchain) d3dkmt_swapchain_destroy_remote( surface->swapchain );
     if (surface->target) opengl_drawable_release( surface->target );
@@ -1031,6 +1033,17 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
         if (ret != GL_FRAMEBUFFER_COMPLETE) ERR( "glCheckFramebufferStatus returned %#x\n", ret );
 
         draw_buffer = GL_COLOR_ATTACHMENT0;
+    }
+
+    if (drawable->read_fbo != drawable->draw_fbo)
+    {
+        /* Resolve mutlisampled draw buffer. */
+        funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, drawable->draw_fbo );
+        funcs->p_glReadBuffer( GL_COLOR_ATTACHMENT0 );
+        funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, drawable->read_fbo );
+        funcs->p_glDrawBuffer( GL_COLOR_ATTACHMENT0 );
+        if (drawable->srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );
+        funcs->p_glBlitFramebuffer( 0, 0, src.cx, src.cy, 0, 0, src.cx, src.cy, GL_COLOR_BUFFER_BIT, GL_NEAREST );
     }
 
     funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, drawable->read_fbo );

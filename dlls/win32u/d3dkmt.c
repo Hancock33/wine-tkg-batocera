@@ -699,7 +699,7 @@ NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
     {
         HWND hwnd = UlongToHandle( desc->hContext );
         RECT *rect = desc->pPrivateDriverData;
-        struct ratio dpi = get_dpi_for_window( hwnd );
+        UINT dpi = get_dpi_for_window( hwnd );
         WND *win;
 
         if (desc->PrivateDriverDataSize != sizeof(*rect)) return STATUS_INVALID_PARAMETER;
@@ -929,6 +929,15 @@ NTSTATUS WINAPI NtGdiDdDDIQueryVideoMemoryInfo( D3DKMT_QUERYVIDEOMEMORYINFO *des
 
     WARN( "Failed to find Vulkan physical device\n" );
     return STATUS_SUCCESS;
+}
+
+/******************************************************************************
+ *           NtGdiDdDDISetProcessSchedulingPriorityClass    (win32u.@)
+ */
+NTSTATUS WINAPI NtGdiDdDDISetProcessSchedulingPriorityClass( HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS priority )
+{
+    FIXME( "(%p, %u): stub\n", process, priority );
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 /******************************************************************************

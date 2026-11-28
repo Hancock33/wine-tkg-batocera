@@ -962,6 +962,7 @@ static HRESULT WINAPI test_media_sink_Shutdown(IMFMediaSink *iface)
         sink->stream = NULL;
     }
 
+    todo_wine_if(sink->shutdown)
     ok(!sink->shutdown, "Unexpected call.\n");
     sink->shutdown = TRUE;
     return S_OK;
@@ -7951,7 +7952,6 @@ static void test_evr(void)
 
     hr = IMFActivate_ActivateObject(activate, &IID_IMFMediaSink, (void **)&sink);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    if (!sink) return;
 
     check_interface(sink, &IID_IMFMediaSinkPreroll, TRUE);
     check_interface(sink, &IID_IMFVideoRenderer, TRUE);
@@ -8714,13 +8714,13 @@ static void test_scheme_resolvers(void)
     hr = IMFSourceResolver_CreateObjectFromURL(resolver, L"http://test.winehq.bla/tests/test.mp3", MF_RESOLUTION_BYTESTREAM, NULL, &type, &object);
     ok(hr == NS_E_SERVER_NOT_FOUND, "got hr %#lx\n", hr);
     hr = IMFSourceResolver_CreateObjectFromURL(resolver, L"https://test.winehq.bla/tests/test.mp3", MF_RESOLUTION_BYTESTREAM, NULL, &type, &object);
-    ok(hr == WININET_E_NAME_NOT_RESOLVED, "got hr %#lx\n", hr);
+    ok(FAILED(hr), "got hr %#lx\n", hr);
     hr = IMFSourceResolver_CreateObjectFromURL(resolver, L"httpd://test.winehq.bla/tests/test.mp3", MF_RESOLUTION_BYTESTREAM, NULL, &type, &object);
-    ok(hr == WININET_E_NAME_NOT_RESOLVED, "got hr %#lx\n", hr);
+    ok(FAILED(hr), "got hr %#lx\n", hr);
     hr = IMFSourceResolver_CreateObjectFromURL(resolver, L"httpsd://test.winehq.bla/tests/test.mp3", MF_RESOLUTION_BYTESTREAM, NULL, &type, &object);
-    ok(hr == WININET_E_NAME_NOT_RESOLVED, "got hr %#lx\n", hr);
+    ok(FAILED(hr), "got hr %#lx\n", hr);
     hr = IMFSourceResolver_CreateObjectFromURL(resolver, L"mms://test.winehq.bla/tests/test.mp3", MF_RESOLUTION_BYTESTREAM, NULL, &type, &object);
-    ok(hr == WININET_E_NAME_NOT_RESOLVED, "got hr %#lx\n", hr);
+    ok(FAILED(hr), "got hr %#lx\n", hr);
 
     hr = IMFSourceResolver_CreateObjectFromURL(resolver, L"http://test.winehq.org/tests/invalid.mp3", MF_RESOLUTION_BYTESTREAM, NULL, &type, &object);
     ok(hr == NS_E_FILE_NOT_FOUND, "got hr %#lx\n", hr);
@@ -12318,6 +12318,156 @@ static void test_media_session_unused_stream_selection(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 }
 
+static void test_topology_reuse(void)
+{
+    media_type_desc video_nv12_desc =
+    {
+        ATTR_GUID(MF_MT_MAJOR_TYPE, MFMediaType_Video),
+        ATTR_GUID(MF_MT_SUBTYPE, MFVideoFormat_NV12),
+    };
+    IMFTopology *topology, *raw_topology;
+    struct test_stream_sink *stream_sink;
+    struct test_media_sink *media_sink;
+    struct test_handler *handler;
+    IMFAsyncCallback *callback;
+    IMFTopoLoader *topo_loader;
+    IMFMediaType *output_type;
+    IMFMediaSession *session;
+    DWORD samples_count = 0;
+    IMFMediaSource *source;
+    PROPVARIANT propvar;
+    HRESULT hr;
+
+    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    ok(hr == S_OK, "Failed to start up, hr %#lx.\n", hr);
+
+    if (!(source = create_media_source(L"test.mp4", L"video/mp4")))
+    {
+        todo_wine /* Gitlab CI Debian runner */
+        win_skip("MP4 media source is not supported, skipping tests.\n");
+        MFShutdown();
+        return;
+    }
+
+    hr = MFCreateMediaType(&output_type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    init_media_type(output_type, video_nv12_desc, -1);
+
+    handler = create_test_handler();
+    handler->media_types_count = 1;
+    handler->media_types = &output_type;
+    IMFMediaType_AddRef((handler->current_type = output_type));
+    media_sink = create_test_media_sink(&handler->IMFMediaTypeHandler_iface);
+    IMFMediaTypeHandler_Release(&handler->IMFMediaTypeHandler_iface);
+    media_sink->characteristics = MEDIASINK_FIXED_STREAMS;
+    stream_sink = media_sink->stream;
+
+    raw_topology = create_test_topology_unk(source, (IUnknown *)stream_sink, NULL, NULL);
+    hr = MFCreateTopoLoader(&topo_loader);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFTopoLoader_Load(topo_loader, raw_topology, &topology, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IMFTopology_Release(raw_topology);
+    IMFTopoLoader_Release(topo_loader);
+
+    hr = MFCreateMediaSession(NULL, &session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFMediaSession_SetTopology(session, 0, topology);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    callback = create_test_callback(TRUE);
+    hr = wait_media_event(session, callback, MESessionTopologySet, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+
+    SET_EXPECT(test_media_sink_GetPresentationClock);
+    SET_EXPECT(test_media_sink_SetPresentationClock);
+    SET_EXPECT(test_media_sink_GetStreamSinkCount);
+    SET_EXPECT(test_stream_sink_ProcessSample);
+
+    propvar.vt = VT_EMPTY;
+    hr = IMFMediaSession_Start(session, &GUID_NULL, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event(session, callback, MESessionStarted, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+
+    while (hr == WAIT_OBJECT_0 && SUCCEEDED(hr = IMFCollection_GetElementCount(stream_sink->samples, &samples_count)) && samples_count < 2)
+    {
+        hr = WaitForSingleObject(stream_sink->sample_event, 1000);
+        ok(hr == WAIT_OBJECT_0, "Unexpected hr %#lx.\n", hr);
+    }
+    ok(samples_count == 2, "Unexpected samples count %ld.\n", samples_count);
+
+    SET_EXPECT(test_stream_sink_Flush);
+    hr = IMFMediaSession_Stop(session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionStopped, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IMFMediaSession_SetTopology(session, MFSESSION_SETTOPOLOGY_IMMEDIATE, topology);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionTopologySet, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+
+    IMFCollection_RemoveAllElements(stream_sink->samples);
+
+    SET_EXPECT(test_media_sink_GetPresentationClock);
+    SET_EXPECT(test_media_sink_SetPresentationClock);
+    SET_EXPECT(test_media_sink_GetStreamSinkCount);
+    SET_EXPECT(test_stream_sink_ProcessSample);
+    SET_EXPECT(test_stream_sink_PlaceMarker);
+
+    /* Request samples before starting. Reusing the topology means the sink may still be subscribed to events. */
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+
+    propvar.vt = VT_I8;
+    propvar.hVal.QuadPart = 0;
+    hr = IMFMediaSession_Start(session, &GUID_NULL, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event(session, callback, MESessionStarted, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+
+    samples_count = 0;
+    while (hr == WAIT_OBJECT_0 && SUCCEEDED(hr = IMFCollection_GetElementCount(stream_sink->samples, &samples_count)) && samples_count < 4)
+    {
+        SET_EXPECT(test_media_sink_GetStreamSinkCount);
+        hr = WaitForSingleObject(stream_sink->sample_event, 1000);
+        ok(hr == WAIT_OBJECT_0, "Unexpected hr %#lx.\n", hr);
+    }
+    ok(samples_count == 4, "Unexpected samples count %ld.\n", samples_count);
+
+    SET_EXPECT(test_stream_sink_Flush);
+    hr = IMFMediaSession_Close(session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionClosed, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IMFMediaSource_Shutdown(source);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFMediaSession_Shutdown(session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    IMFAsyncCallback_Release(callback);
+    IMFMediaSession_Release(session);
+    IMFTopology_Release(topology);
+    IMFMediaSink_Release(&media_sink->IMFMediaSink_iface);
+    IMFMediaType_Release(output_type);
+    IMFMediaSource_Release(source);
+
+    hr = MFShutdown();
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+}
+
 static void test_network_bytestream(void)
 {
     static const WCHAR *URL = L"http://test.winehq.org/tests/test.mp3";
@@ -12380,7 +12530,7 @@ static void test_network_bytestream(void)
         ok(hr == S_OK, "Got hr %#lx\n", hr);
         ok(IsEqualGUID(&key, &MF_BYTESTREAM_EFFECTIVE_URL), "Got key %s\n", debugstr_guid(&key));
         ok(var.vt == VT_LPWSTR, "Got type %d\n", var.vt);
-        ok(!lstrcmpW(var.pwszVal, EFFECTIVE_URL), "Got value %s\n", var.pszVal);
+        ok(!lstrcmpW(var.pwszVal, EFFECTIVE_URL), "Got value %s\n", debugstr_w(var.pwszVal));
         memset(&key, 0, sizeof(key));
         PropVariantClear(&var);
 
@@ -12388,7 +12538,7 @@ static void test_network_bytestream(void)
         ok(hr == S_OK, "Got hr %#lx\n", hr);
         ok(IsEqualGUID(&key, &MF_BYTESTREAM_CONTENT_TYPE), "Got key %s\n", debugstr_guid(&key));
         ok(var.vt == VT_LPWSTR, "Got type %d\n", var.vt);
-        ok(!lstrcmpW(var.pwszVal, CONTENT_TYPE), "Got value %s\n", var.pszVal);
+        ok(!lstrcmpW(var.pwszVal, CONTENT_TYPE), "Got value %s\n", debugstr_w(var.pwszVal));
         memset(&key, 0, sizeof(key));
         PropVariantClear(&var);
 
@@ -12415,7 +12565,9 @@ static void test_network_bytestream(void)
 
     ptr = NULL;
     hr = IUnknown_QueryInterface(object, &IID_IMFByteStreamCacheControl, &ptr);
+    todo_wine
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    todo_wine
     ok(ptr != NULL, "Got NULL ptr.\n");
     if (SUCCEEDED(hr) && ptr)
     {
@@ -12430,7 +12582,9 @@ static void test_network_bytestream(void)
 
     ptr = NULL;
     hr = IUnknown_QueryInterface(object, &IID_IMFByteStreamBuffering, &ptr);
+    todo_wine
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    todo_wine
     ok(ptr != NULL, "Got NULL ptr.\n");
     if (SUCCEEDED(hr) && ptr)
     {
@@ -12497,7 +12651,9 @@ static void test_network_bytestream(void)
 
     ptr = NULL;
     hr = IUnknown_QueryInterface(object, &IID_IMFByteStreamTimeSeek, &ptr);
+    todo_wine
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    todo_wine
     ok(ptr != NULL, "Got NULL ptr.\n");
     if (SUCCEEDED(hr) && ptr)
     {
@@ -12539,20 +12695,20 @@ static void test_network_bytestream(void)
         ULONG read = 0, written = 0;
         QWORD len = 0;
 
-        hr = IMFByteStream_SetLength((IMFByteStream*)object, 1000);
+        hr = IMFByteStream_SetLength((IMFByteStream*)object, 1024);
         ok(hr == E_NOTIMPL, "Got hr %#lx.\n", hr);
 
-        hr = IMFByteStream_SetCurrentPosition((IMFByteStream*)object, 1000);
+        hr = IMFByteStream_SetCurrentPosition((IMFByteStream*)object, 1024);
         ok(hr == S_OK, "Got hr %#lx.\n", hr);
 
         hr = IMFByteStream_Read((IMFByteStream*)object, tmp, 8192, &read);
         ok(hr == S_OK, "Got hr %#lx.\n", hr);
-        ok(read == 3365, "read = %lu\n", read);
+        ok(read == 3341, "read = %lu\n", read);
 
-        hr = IMFByteStream_SetCurrentPosition((IMFByteStream*)object, 1000);
+        hr = IMFByteStream_SetCurrentPosition((IMFByteStream*)object, 1024);
         ok(hr == S_OK, "Got hr %#lx.\n", hr);
 
-        hr = IMFByteStream_Write((IMFByteStream*)object, tmp, 1000, &written);
+        hr = IMFByteStream_Write((IMFByteStream*)object, tmp, 1024, &written);
         ok(hr == E_NOTIMPL, "Got hr %#lx.\n", hr);
         ok(written == 0, "written = %lu\n", written);
 
@@ -12571,7 +12727,9 @@ static void test_network_bytestream(void)
 
     ptr = NULL;
     hr = MFGetService(object, &MFNETSOURCE_STATISTICS_SERVICE, &IID_IPropertyStore, &ptr);
+    todo_wine
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    todo_wine
     ok(ptr != NULL, "Got NULL ptr.\n");
     if (SUCCEEDED(hr) && ptr)
     {
@@ -12593,7 +12751,9 @@ static void test_network_bytestream(void)
 
     ptr = NULL;
     hr = IUnknown_QueryInterface(object, &IID_IMFMediaEventGenerator, &ptr);
+    todo_wine
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    todo_wine
     ok(ptr != NULL, "Got NULL ptr.\n");
     if (SUCCEEDED(hr) && ptr)
     {
@@ -12684,7 +12844,6 @@ START_TEST(mf)
     test_media_session_Start();
     test_MFEnumDeviceSources();
     test_media_session_Close();
-    test_network_bytestream();
     test_media_session_source_shutdown();
     test_media_session_thinning();
     test_media_session_seek();
@@ -12694,4 +12853,6 @@ START_TEST(mf)
     test_media_session_sink_shutdown();
     test_async_transform();
     test_media_session_unused_stream_selection();
+    test_topology_reuse();
+    test_network_bytestream();
 }

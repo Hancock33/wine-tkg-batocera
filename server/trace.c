@@ -1695,8 +1695,7 @@ static void dump_varargs_monitor_infos( const char *prefix, data_size_t size )
     {
         dump_rectangle( "{raw:", &monitor->raw );
         dump_rectangle( ",virt:", &monitor->virt );
-        fprintf( stderr, ",flags:%#x", monitor->flags );
-        dump_ratio( ",dpi:", &monitor->dpi );
+        fprintf( stderr, ",flags:%#x,dpi:%u", monitor->flags, monitor->dpi );
         fputc( '}', stderr );
         if (--len) fputc( ',', stderr );
     }
@@ -1715,6 +1714,18 @@ static void dump_varargs_class_info( const char *prefix, data_size_t size )
     dump_uint64( ",wndproc=", &info->wndproc );
     dump_uint64( ",menu_name=", &info->menu_name );
     fputc( '}', stderr );
+    remove_data( sizeof(*info) );
+}
+
+static void dump_varargs_window_info( const char *prefix, data_size_t size )
+{
+    const struct window_info *info = cur_data;
+
+    fprintf( stderr, "%s{", prefix );
+    dump_uint64( "id=", &info->id );
+    dump_uint64( ",instance=", &info->instance );
+    dump_uint64( ",user_data=", &info->user_data );
+    fprintf( stderr, ",style={ws=%08x,ex=%08x}}", info->style.ws, info->style.ex );
     remove_data( sizeof(*info) );
 }
 

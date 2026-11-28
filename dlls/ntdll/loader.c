@@ -2169,7 +2169,7 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
         else
             ret = find_ordinal_export( &context, ord - context.exports->Base, (FARPROC *)address );
 
-        if (address && is_hidden_export( address ))
+        if (address && is_hidden_export( *address ))
         {
             *address = NULL;
             ret = STATUS_PROCEDURE_NOT_FOUND;
