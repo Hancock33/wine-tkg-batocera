@@ -486,6 +486,12 @@ static inline const char *debugstr_sockopt(int level, int optname)
             DEBUG_SOCKOPT(IPV6_DONTFRAG);
         }
         break;
+
+        DEBUG_SOCKLEVEL(IPPROTO_UDP);
+        switch(optname)
+        {
+            DEBUG_SOCKOPT(UDP_SEND_MSG_SIZE);
+        }
     }
 #undef DEBUG_SOCKLEVEL
 #undef DEBUG_SOCKOPT
@@ -1151,7 +1157,7 @@ static int WS2_recv_base( SOCKET s, WSABUF *buffers, DWORD buffer_count, DWORD *
     return status ? -1 : 0;
 }
 
-static int WS2_sendto( SOCKET s, WSABUF *buffers, DWORD buffer_count, DWORD *ret_size, DWORD flags,
+static int WS2_sendto( SOCKET s, WSABUF *buffers, DWORD buffer_count, WSABUF *control, DWORD *ret_size, DWORD flags,
                        const struct sockaddr *addr, int addr_len, OVERLAPPED *overlapped,
                        LPWSAOVERLAPPED_COMPLETION_ROUTINE completion )
 {
@@ -1203,6 +1209,7 @@ static int WS2_sendto( SOCKET s, WSABUF *buffers, DWORD buffer_count, DWORD *ret
     params.force_async = !!overlapped;
     params.count = buffer_count;
     params.buffers_ptr = u64_from_user_ptr( buffers );
+    params.control_ptr = u64_from_user_ptr( control );
 
     status = NtDeviceIoControlFile( (HANDLE)s, event, apc, cvalue, piosb,
                                     IOCTL_AFD_WINE_SENDMSG, &params, sizeof(params), NULL, 0 );
@@ -1232,7 +1239,7 @@ int WINAPI WSASendMsg( SOCKET s, LPWSAMSG msg, DWORD dwFlags, LPDWORD lpNumberOf
         return SOCKET_ERROR;
     }
 
-    return WS2_sendto( s, msg->lpBuffers, msg->dwBufferCount, lpNumberOfBytesSent,
+    return WS2_sendto( s, msg->lpBuffers, msg->dwBufferCount, &msg->Control, lpNumberOfBytesSent,
                        dwFlags, msg->name, msg->namelen,
                        lpOverlapped, lpCompletionRoutine );
 }
@@ -1271,7 +1278,11 @@ int WINAPI bind( SOCKET s, const struct sockaddr *addr, int len )
     IO_STATUS_BLOCK io;
     HANDLE sync_event;
     NTSTATUS status;
-    const int bind_len = len;
+    const struct sockaddr *req_addr = addr;
+    /* The corresponding unix path is appended to a buffer with
+     * the structure sockaddr_un and can have a length of <= PATH_MAX */
+    struct sockaddr_un sun = { 0 };
+    int req_len = len;
     char *unix_path = NULL;
     int unix_varargs_size = 0;
 
@@ -1340,13 +1351,44 @@ int WINAPI bind( SOCKET s, const struct sockaddr *addr, int len )
 
     if (!(sync_event = get_sync_event())) return -1;
 
-    if (addr->sa_family == AF_UNIX && *addr->sa_data)
+    if (addr->sa_family == AF_UNIX)
     {
-        /* The corresponding unix path is appended to a buffer with
-         * the structure sockaddr_un and can have a length of <= PATH_MAX */
-        struct sockaddr_un sun = { 0 };
         WCHAR *sun_pathW;
-        memcpy(&sun, addr, len);
+
+        memcpy( &sun, addr, min( len, (int)sizeof(sun) ));
+
+        if (len <= offsetof(struct sockaddr_un, sun_path))
+        {
+            /* An address carrying only sun_family requests an autobind. Windows
+             * has no abstract sockets, so it assigns a path; do the same, or
+             * getsockname() would hand the caller an address it cannot connect to. */
+            static LONG autobind_seq;
+            WCHAR pathW[MAX_PATH];
+            DWORD dir_len = GetTempPathW( ARRAY_SIZE(pathW), pathW );
+
+            if (!dir_len || dir_len + 40 >= ARRAY_SIZE(pathW))
+            {
+                SetLastError( WSAEFAULT );
+                return -1;
+            }
+            swprintf( pathW + dir_len, ARRAY_SIZE(pathW) - dir_len, L"wine-autobind-%08x-%08x.sock",
+                      (unsigned int)GetCurrentProcessId(),
+                      (unsigned int)InterlockedIncrement( &autobind_seq ) );
+            /* Nothing removes the socket file when the socket goes away, and process
+             * ids are reused, so a previous run may have left this name behind. Since
+             * that run cannot still hold it - its id is ours now - drop the stale file
+             * instead of failing with WSAEADDRINUSE. This also bounds how many of them
+             * can accumulate. */
+            DeleteFileW( pathW );
+            if (!WideCharToMultiByte( CP_ACP, 0, pathW, -1, sun.sun_path, sizeof(sun.sun_path), NULL, NULL ))
+            {
+                SetLastError( WSAEFAULT );
+                return -1;
+            }
+            req_addr = (const struct sockaddr *)&sun;
+            req_len = offsetof(struct sockaddr_un, sun_path) + strlen( sun.sun_path ) + 1;
+        }
+
         if (strlen( sun.sun_path ))
         {
             sun_pathW = strdupAtoW( sun.sun_path );
@@ -1376,7 +1418,7 @@ int WINAPI bind( SOCKET s, const struct sockaddr *addr, int len )
     params->unknown = 0;
     if (addr->sa_family == AF_UNIX)
         memset( &params->addr, 0, len );
-    memcpy( &params->addr, addr, bind_len );
+    memcpy( &params->addr, req_addr, req_len );
     if (unix_path)
         memcpy( (char *)&params->addr + len, unix_path, unix_varargs_size );
 
@@ -1501,6 +1543,8 @@ static BOOL WINAPI WS2_ConnectEx( SOCKET s, const struct sockaddr *name, int nam
 {
     struct afd_connect_params *params;
     void *cvalue = NULL;
+    char *unix_path = NULL;
+    int unix_varargs_size = 0;
     NTSTATUS status;
 
     TRACE( "socket %#Ix, ptr %p %s, length %d, send_buffer %p, send_len %lu, overlapped %p\n",
@@ -1512,24 +1556,50 @@ static BOOL WINAPI WS2_ConnectEx( SOCKET s, const struct sockaddr *name, int nam
         return FALSE;
     }
 
+    if (name->sa_family == AF_UNIX && *name->sa_data)
+    {
+        WCHAR *sun_pathW;
+
+        /* The server expects the translated Unix path appended to the address,
+         * which leaves no room for connect data on AF_UNIX sockets. */
+        if (send_len)
+        {
+            SetLastError( WSAEOPNOTSUPP );
+            return FALSE;
+        }
+
+        sun_pathW = strdupAtoW( name->sa_data );
+        unix_path = wine_get_unix_file_name( sun_pathW );
+        free( sun_pathW );
+        if (!unix_path)
+            return FALSE;
+        unix_varargs_size = strlen( unix_path );
+    }
+
     if (!((ULONG_PTR)overlapped->hEvent & 1)) cvalue = overlapped;
     overlapped->Internal = STATUS_PENDING;
     overlapped->InternalHigh = 0;
 
-    if (!(params = malloc( sizeof(*params) + namelen + send_len )))
+    if (!(params = malloc( sizeof(*params) + namelen + send_len + unix_varargs_size )))
     {
+        free( unix_path );
         SetLastError( ERROR_NOT_ENOUGH_MEMORY );
         return SOCKET_ERROR;
     }
     params->addr_len = namelen;
     params->synchronous = FALSE;
     memcpy( params + 1, name, namelen );
-    memcpy( (char *)(params + 1) + namelen, send_buffer, send_len );
+    if (unix_path)
+        memcpy( (char *)(params + 1) + namelen, unix_path, unix_varargs_size );
+    else
+        memcpy( (char *)(params + 1) + namelen, send_buffer, send_len );
 
     status = NtDeviceIoControlFile( SOCKET2HANDLE(s), overlapped->hEvent, NULL, cvalue,
                                     (IO_STATUS_BLOCK *)overlapped, IOCTL_AFD_WINE_CONNECT,
-                                    params, sizeof(*params) + namelen + send_len, NULL, 0 );
+                                    params, sizeof(*params) + namelen + send_len + unix_varargs_size,
+                                    NULL, 0 );
     free( params );
+    free( unix_path );
     if (ret_len) *ret_len = overlapped->InternalHigh;
     SetLastError( NtStatusToWSAError( status ) );
     TRACE( "status %#lx.\n", status );
@@ -2383,6 +2453,24 @@ int WINAPI getsockopt( SOCKET s, int level, int optname, char *optval, int *optl
             return -1;
         }
 
+    case IPPROTO_UDP:
+        switch(optname)
+        {
+        case UDP_SEND_MSG_SIZE:
+            if (*optlen < sizeof(DWORD) || !optval)
+            {
+                SetLastError( WSAEFAULT );
+                return SOCKET_ERROR;
+            }
+            *optlen = sizeof(DWORD);
+            return server_getsockopt( s, IOCTL_AFD_WINE_GET_UDP_SEND_MSG_SIZE, optval, optlen );
+
+        default:
+            FIXME( "unrecognized UDP option %u\n", optname );
+            SetLastError( WSAENOPROTOOPT );
+            return -1;
+        }
+
     default:
         WARN("Unknown level: 0x%08x\n", level);
         SetLastError(WSAEINVAL);
@@ -2436,9 +2524,11 @@ static const char *debugstr_wsaioctl(DWORD code)
         IOCTL_NAME(SIO_SET_COMPATIBILITY_MODE);
         IOCTL_NAME(SIO_SET_GROUP_QOS);
         IOCTL_NAME(SIO_SET_QOS);
+        IOCTL_NAME(SIO_TCP_INITIAL_RTO);
         IOCTL_NAME(SIO_TRANSLATE_HANDLE);
         IOCTL_NAME(SIO_UDP_CONNRESET);
         IOCTL_NAME(SIO_UDP_NETRESET);
+        IOCTL_NAME(SIO_AF_UNIX_GETPEERPID);
     }
 #undef IOCTL_NAME
 
@@ -2803,6 +2893,17 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_buff, DWORD in_size, LPVOID 
         return ret ? -1 : 0;
     }
 
+    case SIO_TCP_INITIAL_RTO:
+    {
+        DWORD ret;
+
+        ret = server_ioctl_sock( s, IOCTL_AFD_WINE_TCP_INITIAL_RTO, in_buff, in_size,
+                                 out_buff, out_size, ret_size, overlapped, completion );
+        if (!overlapped || completion) *ret_size = 0;
+        SetLastError( ret );
+        return ret ? -1 : 0;
+    }
+
     case SIO_ROUTING_INTERFACE_QUERY:
     {
         struct sockaddr *daddr = (struct sockaddr *)in_buff;
@@ -2917,6 +3018,17 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_buff, DWORD in_size, LPVOID 
                                  NULL, 0, ret_size, overlapped, completion );
         if (overlapped) ret = ERROR_IO_PENDING;
         if (!ret) *ret_size = sizeof(SOCKET);
+        SetLastError( ret );
+        return ret ? -1 : 0;
+    }
+
+    case SIO_AF_UNIX_GETPEERPID:
+    {
+        DWORD ret;
+
+        ret = server_ioctl_sock( s, IOCTL_AFD_WINE_GETPEERPID, NULL, 0,
+                                 out_buff, out_size, ret_size, overlapped, completion );
+        if (!ret) *ret_size = sizeof(DWORD);
         SetLastError( ret );
         return ret ? -1 : 0;
     }
@@ -3334,7 +3446,7 @@ int WINAPI send( SOCKET s, const char *buf, int len, int flags )
     wsabuf.len = len;
     wsabuf.buf = (char*) buf;
 
-    if ( WS2_sendto( s, &wsabuf, 1, &n, flags, NULL, 0, NULL, NULL) == SOCKET_ERROR )
+    if ( WS2_sendto( s, &wsabuf, 1, NULL, &n, flags, NULL, 0, NULL, NULL) == SOCKET_ERROR )
         return SOCKET_ERROR;
     else
         return n;
@@ -3348,7 +3460,7 @@ INT WINAPI WSASend( SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
                     LPWSAOVERLAPPED lpOverlapped,
                     LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine )
 {
-    return WS2_sendto( s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags,
+    return WS2_sendto( s, lpBuffers, dwBufferCount, NULL, lpNumberOfBytesSent, dwFlags,
                       NULL, 0, lpOverlapped, lpCompletionRoutine );
 }
 
@@ -3371,7 +3483,7 @@ INT WINAPI WSASendTo( SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
                       LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine )
 {
     /* Garena hooks WSASendTo(), so we need a wrapper */
-    return WS2_sendto( s, lpBuffers, dwBufferCount,
+    return WS2_sendto( s, lpBuffers, dwBufferCount, NULL,
                 lpNumberOfBytesSent, dwFlags,
                 to, tolen,
                 lpOverlapped, lpCompletionRoutine );
@@ -3388,7 +3500,7 @@ int WINAPI sendto( SOCKET s, const char *buf, int len, int flags, const struct s
     wsabuf.len = len;
     wsabuf.buf = (char*) buf;
 
-    if ( WS2_sendto(s, &wsabuf, 1, &n, flags, to, tolen, NULL, NULL) == SOCKET_ERROR )
+    if ( WS2_sendto(s, &wsabuf, 1, NULL, &n, flags, to, tolen, NULL, NULL) == SOCKET_ERROR )
         return SOCKET_ERROR;
     else
         return n;
@@ -3884,6 +3996,23 @@ int WINAPI setsockopt( SOCKET s, int level, int optname, const char *optval, int
             return SOCKET_ERROR;
         }
         break;
+
+    case IPPROTO_UDP:
+        switch(optname)
+        {
+        case UDP_SEND_MSG_SIZE:
+            if (optlen < sizeof(DWORD) || !optval)
+            {
+                SetLastError( WSAEFAULT );
+                return SOCKET_ERROR;
+            }
+            return server_setsockopt( s, IOCTL_AFD_WINE_SET_UDP_SEND_MSG_SIZE, optval, optlen );
+
+        default:
+            FIXME( "unrecognized UDP option %u\n", optname );
+            SetLastError( WSAENOPROTOOPT );
+            return -1;
+        }
 
     default:
         WARN("Unknown level: 0x%08x\n", level);

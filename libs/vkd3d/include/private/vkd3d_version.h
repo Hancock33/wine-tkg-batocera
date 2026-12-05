@@ -1,1 +1,1 @@
-#define VKD3D_VCS_ID " (git 323e5888)"
+#define VKD3D_VCS_ID " (git 5abedaa2)"

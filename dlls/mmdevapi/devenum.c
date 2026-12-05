@@ -497,7 +497,7 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
         if (!RegCreateKeyExW(key, L"Properties", 0, NULL, 0, KEY_WRITE|KEY_READ|KEY_WOW64_64KEY, NULL, &keyprop, NULL))
         {
             PROPVARIANT pv;
-            WCHAR *type;
+            WCHAR *type = NULL;
             DWORD len;
 
             pv.vt = VT_LPWSTR;
@@ -513,7 +513,7 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
                 if (SUCCEEDED(MMDevice_GetPropValue(id, flow, &devicepath_key, &pv2)) && pv2.vt == VT_LPWSTR) {
                     const WCHAR *override;
                     if ((override = find_product_name_override(pv2.pwszVal)) != NULL)
-                        pv.pwszVal = (WCHAR*) override;
+                        pv.pwszVal = type = (WCHAR*) override;
                 }
 
                 PropVariantClear(&pv2);
@@ -521,7 +521,8 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
 
             MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_DeviceInterface_FriendlyName, &pv);
 
-            pv.pwszVal = type = (WCHAR *)(flow == eCapture ? L"Microphone" : L"Speakers");
+            if (!type)
+                pv.pwszVal = type = (WCHAR *)(flow == eCapture ? L"Microphone" : L"Speakers");
             MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_Device_DeviceDesc, &pv);
 
             len = (wcslen(type) + wcslen(cur->drv_id) + wcslen(L" ()") + 1);

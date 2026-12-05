@@ -895,6 +895,13 @@ static void shader_sm4_read_dcl_resource(struct vsir_instruction *ins, uint32_t 
     tpf_read_dst_operand(tpf, &tokens, end, reg_data_type, &semantic->resource.reg);
     shader_sm4_set_descriptor_register_range(tpf, &semantic->resource.reg.reg, &semantic->resource.range);
 
+    if (tokens >= end)
+    {
+        WARN("Invalid tokens %p >= end %p.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     components = *tokens++;
     for (i = 0; i < VKD3D_VEC4_SIZE; i++)
     {
@@ -1147,6 +1154,14 @@ static void shader_sm4_read_declaration_count(struct vsir_instruction *ins, uint
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *sm4)
 {
     struct vsir_program *program = sm4->program;
+    const uint32_t *end = &tokens[token_count];
+
+    if (tokens >= end)
+    {
+        WARN("Invalid tokens %p >= end %p.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
 
     ins->declaration.count = *tokens;
     if (opcode == VKD3D_SM4_OP_DCL_TEMPS)
@@ -1164,8 +1179,17 @@ static void shader_sm4_read_declaration_dst(struct vsir_instruction *ins, uint32
 static void shader_sm4_read_declaration_register_semantic(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *tpf)
 {
-    tpf_read_dst_operand(tpf, &tokens, &tokens[token_count],
-            VSIR_DATA_F32, &ins->declaration.register_semantic.reg);
+    const uint32_t *end = &tokens[token_count];
+
+    tpf_read_dst_operand(tpf, &tokens, end, VSIR_DATA_F32, &ins->declaration.register_semantic.reg);
+
+    if (tokens >= end)
+    {
+        WARN("Invalid tokens %p >= end %p.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->declaration.register_semantic.sysval_semantic = *tokens;
 }
 
@@ -1192,10 +1216,11 @@ static void shader_sm4_read_dcl_input_ps_siv(struct vsir_instruction *ins, uint3
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *tpf)
 {
     struct vsir_dst_operand *dst = &ins->declaration.register_semantic.reg;
+    const uint32_t *end = &tokens[token_count];
     struct vsir_signature_element *e;
 
     ins->flags = (opcode_token & VKD3D_SM4_INTERPOLATION_MODE_MASK) >> VKD3D_SM4_INTERPOLATION_MODE_SHIFT;
-    if (tpf_read_dst_operand(tpf, &tokens, &tokens[token_count], VSIR_DATA_F32, dst))
+    if (tpf_read_dst_operand(tpf, &tokens, end, VSIR_DATA_F32, dst))
     {
         if (!(e = vsir_signature_find_element_for_reg(&tpf->program->input_signature,
                 dst->reg.idx[dst->reg.idx_count - 1].offset, dst->write_mask)))
@@ -1205,12 +1230,29 @@ static void shader_sm4_read_dcl_input_ps_siv(struct vsir_instruction *ins, uint3
         else
             e->interpolation_mode = ins->flags;
     }
+
+    if (tokens >= end)
+    {
+        WARN("Invalid tokens %p >= end %p.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->declaration.register_semantic.sysval_semantic = *tokens;
 }
 
 static void shader_sm4_read_dcl_indexable_temp(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *priv)
 {
+    const uint32_t *end = &tokens[token_count];
+
+    if (end - tokens < 3)
+    {
+        WARN("Invalid tokens %p with end %p, need at least 3 tokens.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->declaration.indexable_temp.register_idx = *tokens++;
     ins->declaration.indexable_temp.register_size = *tokens++;
     ins->declaration.indexable_temp.alignment = 0;
@@ -1233,19 +1275,46 @@ static void shader_sm4_read_dcl_global_flags(struct vsir_instruction *ins, uint3
 static void shader_sm5_read_fcall(struct vsir_instruction *ins, uint32_t opcode, uint32_t opcode_token,
         const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *tpf)
 {
+    const uint32_t *end = &tokens[token_count];
+
+    if (tokens >= end)
+    {
+        WARN("Invalid tokens %p >= end %p.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->src[0].reg.u.fp_body_idx = *tokens++;
-    tpf_read_src_operand(tpf, &tokens, &tokens[token_count], VSIR_DATA_OPAQUE, &ins->src[0]);
+    tpf_read_src_operand(tpf, &tokens, end, VSIR_DATA_OPAQUE, &ins->src[0]);
 }
 
 static void shader_sm5_read_dcl_function_body(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *priv)
 {
+    const uint32_t *end = &tokens[token_count];
+
+    if (tokens >= end)
+    {
+        WARN("Invalid tokens %p >= end %p.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->declaration.index = *tokens;
 }
 
 static void shader_sm5_read_dcl_function_table(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *priv)
 {
+    const uint32_t *end = &tokens[token_count];
+
+    if (end - tokens < 2)
+    {
+        WARN("Invalid tokens %p with end %p, need at least 2 tokens.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->declaration.index = *tokens++;
     FIXME("Ignoring set of function bodies (count %u).\n", *tokens);
 }
@@ -1253,6 +1322,15 @@ static void shader_sm5_read_dcl_function_table(struct vsir_instruction *ins, uin
 static void shader_sm5_read_dcl_interface(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *priv)
 {
+    const uint32_t *end = &tokens[token_count];
+
+    if (end - tokens < 3)
+    {
+        WARN("Invalid tokens %p with end %p, need at least 3 tokens.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->declaration.fp.index = *tokens++;
     ins->declaration.fp.body_count = *tokens++;
     ins->declaration.fp.array_size = *tokens >> VKD3D_SM5_FP_ARRAY_SIZE_SHIFT;
@@ -1301,6 +1379,15 @@ static void shader_sm5_read_dcl_tessellator_output_primitive(struct vsir_instruc
 static void shader_sm5_read_dcl_hs_max_tessfactor(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *priv)
 {
+    const uint32_t *end = &tokens[token_count];
+
+    if (tokens >= end)
+    {
+        WARN("Invalid tokens %p >= end %p.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->declaration.max_tessellation_factor = *(float *)tokens;
 }
 
@@ -1308,6 +1395,14 @@ static void shader_sm5_read_dcl_thread_group(struct vsir_instruction *ins, uint3
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *sm4)
 {
     struct vsir_program *program = sm4->program;
+    const uint32_t *end = &tokens[token_count];
+
+    if (end - tokens < 3)
+    {
+        WARN("Invalid tokens %p with end %p, need at least 3 tokens.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
 
     ins->declaration.thread_group_size.x = *tokens++;
     ins->declaration.thread_group_size.y = *tokens++;
@@ -1336,6 +1431,14 @@ static void shader_sm5_read_dcl_uav_structured(struct vsir_instruction *ins, uin
     tpf_read_dst_operand(tpf, &tokens, end, VSIR_DATA_UNUSED, &resource->resource.reg);
     shader_sm4_set_descriptor_register_range(tpf, &resource->resource.reg.reg, &resource->resource.range);
     ins->flags = (opcode_token & VKD3D_SM5_UAV_FLAGS_MASK) >> VKD3D_SM5_UAV_FLAGS_SHIFT;
+
+    if (tokens >= end)
+    {
+        WARN("Invalid tokens %p >= end %p.\n", tokens, end);
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     resource->byte_stride = *tokens++;
     if (resource->byte_stride % 4)
         FIXME("Byte stride %u is not multiple of 4.\n", resource->byte_stride);
