@@ -1,7 +1,7 @@
 fatal: destination path 'wine-git' already exists and is not an empty directory.
 fatal: destination path 'wine-staging-git' already exists and is not an empty directory.
-HEAD is now at 0b595616 Release v12.0-rc1
-HEAD is now at 42c95e676ec Release 12.0-rc1.
+HEAD is now at dc3d2988 Release v12.0-rc2
+HEAD is now at a2dbe4e6354 Release 12.0-rc2.
 
 2941e58d7d6e630e88b6e9539414f1d86736c7aa reverted 
 Auto-merging dlls/winebth.sys/winebluetooth.c
@@ -244,9 +244,9 @@ Hunk #1 succeeded at 360 (offset 12 lines).
 patching file dlls/ntdll/unix/unix_private.h
 Hunk #1 succeeded at 743 (offset 2 lines).
 patching file dlls/ntdll/unix/virtual.c
-Hunk #1 succeeded at 3871 (offset 1 line).
-Hunk #2 succeeded at 3907 (offset 1 line).
-Hunk #3 succeeded at 3919 (offset 1 line).
+Hunk #1 succeeded at 3872 (offset 2 lines).
+Hunk #2 succeeded at 3908 (offset 2 lines).
+Hunk #3 succeeded at 3920 (offset 2 lines).
 patching file dlls/wow64/system.c
 
 proton-win10-default.patch -- ( Enforce win10 as default wine version )
@@ -305,7 +305,7 @@ Hunk #4 succeeded at 1129 (offset 2 lines).
 Applying hotfix wine-tkg-patches/hotfixes/GetMappedFileName/Return_nt_filename_and_resolve_DOS_drive_path.mypatch
 patching file dlls/ntdll/unix/virtual.c
 Hunk #1 succeeded at 121 with fuzz 2 (offset -12 lines).
-Hunk #2 succeeded at 6025 (offset 1750 lines).
+Hunk #2 succeeded at 6026 (offset 1751 lines).
 
 Applying hotfix wine-tkg-patches/hotfixes/08cccb5/a608ef1.mypatch
 patching file dlls/dxgi/dxgi_main.c

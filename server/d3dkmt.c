@@ -538,6 +538,7 @@ static void d3dkmt_sync_destroy( struct object *obj )
     }
 
     if (sync->base.global) free_object_handle( sync->base.global );
+    if (sync->base.fd) release_object( sync->base.fd );
     free( sync->base.runtime );
 }
 
@@ -739,7 +740,7 @@ DECL_HANDLER(d3dkmt_share_objects)
         shared->resource = grab_object( resource );
         if ((shared->mutex = mutex)) grab_object( mutex );
         if ((shared->sync = sync)) grab_object( sync );
-        reply->handle = alloc_handle( current->process, shared, req->access, OBJ_INHERIT );
+        reply->handle = alloc_handle_no_access_check( current->process, shared, req->access, OBJ_INHERIT );
         release_object( shared );
     }
     else
@@ -751,7 +752,7 @@ DECL_HANDLER(d3dkmt_share_objects)
         params.ops = &dxgk_shared_sync_ops;
         if (!(shared = create_named_object( &params ))) goto done;
         shared->sync = grab_object( sync );
-        reply->handle = alloc_handle( current->process, shared, req->access, OBJ_INHERIT );
+        reply->handle = alloc_handle_no_access_check( current->process, shared, req->access, OBJ_INHERIT );
         release_object( shared );
     }
 
