@@ -1,9 +1,9 @@
-# Last wine-tkg-staging-git configuration - Sat 12 Dec 06:41:42 GMT 2026 :
+# Last wine-tkg-staging-git configuration - Sat 19 Dec 05:35:46 GMT 2026 :
 
 Local cfg files used
 
-Wine (plain) version: 12.0rc2.r0.ga2dbe4e6354
-Using wine-staging patchset (version 12.0rc2.r0.gdc3d2988)
+Wine (plain) version: 12.0rc3.r0.gc8cb72863a2
+Using wine-staging patchset (version 12.0rc3.r0.g7f2b0278)
 
 Not using vkd3d native library for d3d12 translation (allows using vkd3d-proton)
 
